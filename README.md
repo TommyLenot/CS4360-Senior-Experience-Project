@@ -1,4 +1,4 @@
-﻿# Network Anomaly Detection and Automated Threat Analysis
+# Network Anomaly Detection and Automated Threat Analysis
 
 CS4360 Senior Experience — MSU Denver
 
@@ -129,19 +129,22 @@ docker stop anomaly-backend
 
 ---
 
-## Method 3: AWS REST and WebSocket API Demo
+## Method 3: AWS-Connected Dashboard
+
+This method runs the Dockerized backend on AWS ECS Fargate and connects the React dashboard through authenticated REST and WebSocket APIs.
 
 Install AWS CLI v2 and use an authorized login to the project's AWS account.
 
 ### Step 1 — Install AWS Dependencies
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install boto3 botocore awscrt websocket-client
+.\.venv\Scripts\python.exe -m pip install -r deployment/aws/requirements-dashboard.txt
 ```
 
 ### Step 2 — Sign In to AWS
 
 ```powershell
+$env:AWS_PAGER = ""
 aws login --region us-east-2
 aws sts get-caller-identity
 ```
@@ -151,7 +154,6 @@ aws sts get-caller-identity
 Run from the project root. Keep this PowerShell terminal open.
 
 ```powershell
-$env:AWS_PAGER = ""
 $region = "us-east-2"
 $cluster = "cs4360-anomaly-cluster"
 $lambda = "cs4360-anomaly-backend-proxy"
@@ -162,13 +164,7 @@ if ($LASTEXITCODE -ne 0 -or $existing.taskArns.Count -gt 0) {
     throw "Unable to verify that the cluster is idle."
 }
 
-$launch = aws ecs run-task `
-    --cluster $cluster `
-    --task-definition cs4360-anomaly-backend:2 `
-    --launch-type FARGATE `
-    --count 1 `
-    --network-configuration file://deployment/aws/config/ecs-backend-network.json `
-    --region $region | ConvertFrom-Json
+$launch = aws ecs run-task --cluster $cluster --task-definition cs4360-anomaly-backend:2 --launch-type FARGATE --count 1 --network-configuration file://deployment/aws/config/ecs-backend-network.json --region $region | ConvertFrom-Json
 
 $taskArn = $launch.tasks[0].taskArn
 
@@ -186,98 +182,76 @@ $task = (aws ecs describe-tasks --cluster $cluster --tasks $taskArn --region $re
 
 $privateIp = ($task.attachments | ForEach-Object { $_.details } | Where-Object { $_.name -eq "privateIPv4Address" } | Select-Object -First 1).value
 
-aws lambda update-function-configuration `
-    --function-name $lambda `
-    --environment "Variables={BACKEND_PRIVATE_IP=$privateIp}" `
-    --region $region
+aws lambda update-function-configuration --function-name $lambda --environment "Variables={BACKEND_PRIVATE_IP=$privateIp}" --region $region --no-cli-pager
 
 aws lambda wait function-updated --function-name $lambda --region $region
-```
 
-Check that the backend is healthy before accessing the APIs:
-
-```powershell
 aws ecs describe-tasks --cluster $cluster --tasks $taskArn --region $region --query "tasks[0].{Status:lastStatus,Health:healthStatus}"
 ```
 
 Wait until Status is RUNNING and Health is HEALTHY.
 
-### Step 5 — Demonstrate REST and WebSocket APIs
+### Step 5 — Start the AWS Dashboard Proxy
+
+Open a second PowerShell terminal from the project root.
 
 ```powershell
-@"
-import json
-import urllib.request
-import boto3
-import websocket
-from botocore.auth import SigV4Auth
-from botocore.awsrequest import AWSRequest
-
-region = "us-east-2"
-credentials = boto3.Session(region_name=region).get_credentials().get_frozen_credentials()
-
-rest = "https://us7nrdubc9.execute-api.us-east-2.amazonaws.com/dev"
-ws_url = "wss://fc35hzqbi6.execute-api.us-east-2.amazonaws.com/dev"
-
-def headers(url):
-    request = AWSRequest(method="GET", url=url)
-    SigV4Auth(credentials, "execute-api", region).add_auth(request)
-    return dict(request.headers.items())
-
-print("REST API")
-for path in [
-    "/health",
-    "/datasets",
-    "/models?dataset=nslkdd",
-    "/models?dataset=cicids2017",
-    "/summary?dataset=cicids2017&model=agent",
-    "/investigations?dataset=cicids2017&model=agent&limit=3"
-]:
-    url = rest + path
-    request = urllib.request.Request(url, headers=headers(url))
-    with urllib.request.urlopen(request, timeout=35) as response:
-        print(path, response.status)
-        print(response.read().decode())
-
-print("WebSocket API")
-signed = headers(ws_url.replace("wss://", "https://"))
-ws = websocket.create_connection(
-    ws_url,
-    header=signed,
-    timeout=35
-)
-
-try:
-    for payload in [
-        {"action": "getHealth"},
-        {"action": "getDatasets"},
-        {"action": "getModels", "dataset": "nslkdd"},
-        {"action": "getModels", "dataset": "cicids2017"},
-        {"action": "getSummary", "dataset": "cicids2017", "model": "agent"},
-        {"action": "getInvestigations", "dataset": "cicids2017", "model": "agent", "limit": 3}
-    ]:
-        ws.send(json.dumps(payload))
-        print(ws.recv())
-finally:
-    ws.close()
-"@ | .\.venv\Scripts\python.exe -
+.\.venv\Scripts\python.exe -m uvicorn dashboard_proxy:app --app-dir deployment/aws --host 127.0.0.1 --port 8000
 ```
 
-### Step 6 — Shut Down AWS
+Keep this terminal running. Do not start the regular local FastAPI backend.
 
-Always run these commands after the demonstration, even if an API request fails.
+The proxy signs AWS requests using the authorized AWS session. Dashboard data is retrieved through REST, while investigation results are retrieved through WebSocket.
+
+### Step 6 — Start the React Dashboard
+
+Open a third PowerShell terminal from the project root.
 
 ```powershell
-aws ecs stop-task --cluster $cluster --task $taskArn --region $region
+cd frontend
+
+$env:VITE_API_URL="http://127.0.0.1:8000"
+$env:VITE_AWS_MODE="true"
+
+npm.cmd install
+npm.cmd run dev -- --host 127.0.0.1 --port 5173 --strictPort
+```
+
+Open http://127.0.0.1:5173
+
+The dashboard displays:
+
+- AWS Cloud Deployment
+- AWS Region: us-east-2
+- REST API connection status
+- WebSocket API connection status
+- ECS Fargate backend
+
+Both NSL-KDD and CICIDS2017 can be selected through the dashboard. Detection summaries, network traffic, security alerts and AI investigation results are retrieved from the cloud backend.
+
+### Step 7 — Shut Down AWS
+
+Press Ctrl+C in the frontend and dashboard proxy terminals.
+
+In the frontend terminal, clear AWS mode:
+
+```powershell
+Remove-Item Env:VITE_AWS_MODE -ErrorAction SilentlyContinue
+```
+
+Return to the original AWS terminal.
+
+```powershell
+aws ecs stop-task --cluster $cluster --task $taskArn --region $region --no-cli-pager
 
 aws ecs wait tasks-stopped --cluster $cluster --tasks $taskArn --region $region
 
-aws lambda update-function-configuration --function-name $lambda --environment "Variables={}" --region $region
+aws lambda update-function-configuration --function-name $lambda --environment "Variables={}" --region $region --no-cli-pager
 
 aws lambda wait function-updated --function-name $lambda --region $region
 ```
 
-Verify shutdown:
+Confirm shutdown:
 
 ```powershell
 aws ecs list-tasks --cluster $cluster --region $region
@@ -287,12 +261,13 @@ aws lambda get-function-configuration --function-name $lambda --region $region -
 
 There should be no running tasks and no backend IP configured.
 
-AWS usage may incur charges. Never leave the backend running.
+**AWS usage may incur charges. Never leave the backend running.**
 
-The cloud demonstration uses authenticated REST and WebSocket requests.
-The browser dashboard currently uses the local backend.
+The frontend and authenticated proxy run locally, while the detection and investigation backend runs on AWS. Cloud API access currently supports read-only dashboard operations.
 
 ---
+
+
 ## Additional Documentation
 
 - [AWS Deployment](deployment/aws/DEPLOYMENT.md)
