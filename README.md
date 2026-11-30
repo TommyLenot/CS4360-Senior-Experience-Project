@@ -131,93 +131,168 @@ docker stop anomaly-backend
 
 ## Method 3: AWS REST and WebSocket API Demo
 
-Requires authorized access to the project's existing AWS account.
-Cloning the repository does not grant AWS permissions.
+Install AWS CLI v2 and use an authorized login to the project's AWS account.
 
-### Install AWS Testing Dependencies
+### Step 1 — Install AWS Dependencies
 
 ```powershell
-python -m pip install boto3 botocore awscrt websocket-client
+.\.venv\Scripts\python.exe -m pip install boto3 botocore awscrt websocket-client
 ```
 
-### Authenticate
+### Step 2 — Sign In to AWS
 
 ```powershell
 aws login --region us-east-2
 aws sts get-caller-identity
 ```
 
-### Run Cloud Demonstration
+### Step 3 — Start AWS Backend V2
 
-From the project root:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment/aws/tests/test-cloud-end-to-end.ps1
-```
-
-The cloud testing script is designed to:
-
-- Start the ECS Fargate backend.
-- Connect Lambda to the backend.
-- Execute authenticated REST and WebSocket requests.
-- Stop the ECS task and clear the Lambda backend configuration.
-
-Do not forcibly close the terminal during testing.
-
-### AWS REST API
-
-Base URL:
-
-https://us7nrdubc9.execute-api.us-east-2.amazonaws.com/dev
-
-Available GET endpoints:
-
-- /health
-- /datasets
-- /models
-- /summary
-- /alerts
-- /traffic
-- /investigations
-
-### AWS WebSocket API
-
-Endpoint:
-
-wss://fc35hzqbi6.execute-api.us-east-2.amazonaws.com/dev
-
-Available actions:
-
-- getHealth
-- getDatasets
-- getModels
-- getSummary
-- getAlerts
-- getTraffic
-- getInvestigations
-
-Both APIs require AWS IAM authentication.
-
-### Verify AWS Shutdown
+Run from the project root. Keep this PowerShell terminal open.
 
 ```powershell
-aws ecs list-tasks --cluster cs4360-anomaly-cluster --desired-status RUNNING --region us-east-2 --no-cli-pager
+$env:AWS_PAGER = ""
+$region = "us-east-2"
+$cluster = "cs4360-anomaly-cluster"
+$lambda = "cs4360-anomaly-backend-proxy"
 
-aws ecs list-services --cluster cs4360-anomaly-cluster --region us-east-2 --no-cli-pager
+$existing = aws ecs list-tasks --cluster $cluster --region $region | ConvertFrom-Json
 
-aws lambda get-function-configuration --function-name cs4360-anomaly-backend-proxy --region us-east-2 --query Environment --no-cli-pager
+if ($LASTEXITCODE -ne 0 -or $existing.taskArns.Count -gt 0) {
+    throw "Unable to verify that the cluster is idle."
+}
+
+$launch = aws ecs run-task `
+    --cluster $cluster `
+    --task-definition cs4360-anomaly-backend:2 `
+    --launch-type FARGATE `
+    --count 1 `
+    --network-configuration file://deployment/aws/config/ecs-backend-network.json `
+    --region $region | ConvertFrom-Json
+
+$taskArn = $launch.tasks[0].taskArn
+
+if (-not $taskArn) {
+    throw "ECS task failed to launch."
+}
+
+aws ecs wait tasks-running --cluster $cluster --tasks $taskArn --region $region
 ```
 
-There should be no running ECS tasks or services, and no
-BACKEND_PRIVATE_IP configured in Lambda.
+### Step 4 — Connect Lambda to the Backend
 
-AWS usage may incur charges. Do not leave the backend running.
+```powershell
+$task = (aws ecs describe-tasks --cluster $cluster --tasks $taskArn --region $region | ConvertFrom-Json).tasks[0]
 
-The AWS demonstration uses authenticated API requests rather than
-the local dashboard.
+$privateIp = ($task.attachments | ForEach-Object { $_.details } | Where-Object { $_.name -eq "privateIPv4Address" } | Select-Object -First 1).value
+
+aws lambda update-function-configuration `
+    --function-name $lambda `
+    --environment "Variables={BACKEND_PRIVATE_IP=$privateIp}" `
+    --region $region
+
+aws lambda wait function-updated --function-name $lambda --region $region
+```
+
+Check that the backend is healthy before accessing the APIs:
+
+```powershell
+aws ecs describe-tasks --cluster $cluster --tasks $taskArn --region $region --query "tasks[0].{Status:lastStatus,Health:healthStatus}"
+```
+
+Wait until Status is RUNNING and Health is HEALTHY.
+
+### Step 5 — Demonstrate REST and WebSocket APIs
+
+```powershell
+@"
+import json
+import urllib.request
+import boto3
+import websocket
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+
+region = "us-east-2"
+credentials = boto3.Session(region_name=region).get_credentials().get_frozen_credentials()
+
+rest = "https://us7nrdubc9.execute-api.us-east-2.amazonaws.com/dev"
+ws_url = "wss://fc35hzqbi6.execute-api.us-east-2.amazonaws.com/dev"
+
+def headers(url):
+    request = AWSRequest(method="GET", url=url)
+    SigV4Auth(credentials, "execute-api", region).add_auth(request)
+    return dict(request.headers.items())
+
+print("REST API")
+for path in [
+    "/health",
+    "/datasets",
+    "/models?dataset=nslkdd",
+    "/models?dataset=cicids2017",
+    "/summary?dataset=cicids2017&model=agent",
+    "/investigations?dataset=cicids2017&model=agent&limit=3"
+]:
+    url = rest + path
+    request = urllib.request.Request(url, headers=headers(url))
+    with urllib.request.urlopen(request, timeout=35) as response:
+        print(path, response.status)
+        print(response.read().decode())
+
+print("WebSocket API")
+signed = headers(ws_url.replace("wss://", "https://"))
+ws = websocket.create_connection(
+    ws_url,
+    header=signed,
+    timeout=35
+)
+
+try:
+    for payload in [
+        {"action": "getHealth"},
+        {"action": "getDatasets"},
+        {"action": "getModels", "dataset": "nslkdd"},
+        {"action": "getModels", "dataset": "cicids2017"},
+        {"action": "getSummary", "dataset": "cicids2017", "model": "agent"},
+        {"action": "getInvestigations", "dataset": "cicids2017", "model": "agent", "limit": 3}
+    ]:
+        ws.send(json.dumps(payload))
+        print(ws.recv())
+finally:
+    ws.close()
+"@ | .\.venv\Scripts\python.exe -
+```
+
+### Step 6 — Shut Down AWS
+
+Always run these commands after the demonstration, even if an API request fails.
+
+```powershell
+aws ecs stop-task --cluster $cluster --task $taskArn --region $region
+
+aws ecs wait tasks-stopped --cluster $cluster --tasks $taskArn --region $region
+
+aws lambda update-function-configuration --function-name $lambda --environment "Variables={}" --region $region
+
+aws lambda wait function-updated --function-name $lambda --region $region
+```
+
+Verify shutdown:
+
+```powershell
+aws ecs list-tasks --cluster $cluster --region $region
+
+aws lambda get-function-configuration --function-name $lambda --region $region --query Environment
+```
+
+There should be no running tasks and no backend IP configured.
+
+AWS usage may incur charges. Never leave the backend running.
+
+The cloud demonstration uses authenticated REST and WebSocket requests.
+The browser dashboard currently uses the local backend.
 
 ---
-
 ## Additional Documentation
 
 - [AWS Deployment](deployment/aws/DEPLOYMENT.md)
@@ -227,3 +302,4 @@ the local dashboard.
 
 The project demonstrates anomaly detection using recorded network
 traffic rather than live packet capture.
+
